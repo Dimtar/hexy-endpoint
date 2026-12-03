@@ -78,6 +78,51 @@ struct Inner {
     error: Option<String>,
     last_sync: Option<u64>,
     update: Option<String>,
+    /// Recent problems, newest last, for the diagnostics report.
+    history: std::collections::VecDeque<(u64, String)>,
+}
+
+const HISTORY_LEN: usize = 30;
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Records a problem for the diagnostics report. A problem that is still
+/// there at the next sync is not recorded again.
+fn note_problem(inner: &mut Inner, message: String) {
+    if inner.history.back().is_some_and(|(_, m)| *m == message) {
+        return;
+    }
+    if inner.history.len() == HISTORY_LEN {
+        inner.history.pop_front();
+    }
+    inner.history.push_back((now_secs(), message));
+}
+
+/// "2026-12-03 14:05:09 UTC", without a date library.
+fn format_time(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
 }
 
 struct Shared {
@@ -125,13 +170,27 @@ fn hand_password_to_next_version(app: &AppHandle) {
     let (Some(path), Some(password)) = (handoff_path(app), load_password()) else {
         return;
     };
+    // Written to a new, uniquely named file that only the user can read, then
+    // renamed into place: whatever was at `path` before, including a file
+    // with looser permissions, is replaced rather than written into.
+    let temp = path.with_file_name(format!(
+        "password-handoff.{}.{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     let written = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(&path)
-        .and_then(|mut f| f.write_all(password.as_bytes()));
+        .open(&temp)
+        .and_then(|mut f| {
+            f.write_all(password.as_bytes())?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, &path));
     match written {
         Ok(()) => {
             if let Ok(entry) = keyring_entry() {
@@ -139,7 +198,7 @@ fn hand_password_to_next_version(app: &AppHandle) {
             }
         }
         Err(_) => {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&temp);
         }
     }
 }
@@ -151,6 +210,20 @@ fn hand_password_to_next_version(_app: &AppHandle) {}
 /// the keychain. Also used to undo the handover when an update fails.
 fn take_handed_password(app: &AppHandle) {
     let Some(path) = handoff_path(app) else { return };
+    // Temporary files from a handover that was interrupted before its rename.
+    if let Some(dir) = path.parent() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("password-handoff.")
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
     let Ok(password) = std::fs::read_to_string(&path) else {
         return;
     };
@@ -380,6 +453,11 @@ async fn sync_once(app: &AppHandle) {
             .map(|d| d.as_secs());
         match result {
             Ok(r) => {
+                for share in &r.shares {
+                    if let Some(error) = &share.error {
+                        note_problem(&mut inner, format!("{}: {error}", share.name));
+                    }
+                }
                 inner.shares = r.shares;
                 inner.error = None;
                 // Settings may have been saved while we were syncing; only
@@ -389,7 +467,10 @@ async fn sync_once(app: &AppHandle) {
                     save_config(&shared, &inner.config);
                 }
             }
-            Err(e) => inner.error = Some(e),
+            Err(e) => {
+                note_problem(&mut inner, e.clone());
+                inner.error = Some(e);
+            }
         }
     }
     publish(app);
@@ -653,6 +734,82 @@ fn open_share(app: AppHandle, name: String) -> Result<(), String> {
     platform::open(&host, &m)
 }
 
+/// A plain-text report for bug reports: versions, how shares are mounted,
+/// each share's state and recent problems. It names the server but never
+/// includes the username or password.
+#[tauri::command]
+fn diagnostics(app: AppHandle) -> String {
+    let snap = snapshot(&app);
+    let history: Vec<(u64, String)> = app
+        .state::<Shared>()
+        .inner
+        .lock()
+        .unwrap()
+        .history
+        .iter()
+        .cloned()
+        .collect();
+    let mut out = String::new();
+    let mut line = |text: String| {
+        out.push_str(&text);
+        out.push('\n');
+    };
+    line(format!("Hexy Endpoint {}", snap.version));
+    line(format!(
+        "System: {} ({} {})",
+        platform::os_version(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    line(format!("Mounting: {}", platform::mount_route()));
+    line(format!("Report made: {}", format_time(now_secs())));
+    line(String::new());
+    if snap.config.host.is_empty() || !snap.has_password {
+        line("Not signed in.".into());
+    } else {
+        line(format!("Server: {}", snap.config.host));
+        line(format!(
+            "Mount: {}",
+            match (snap.config.chosen, snap.config.map_all) {
+                (false, _) => "not chosen yet",
+                (true, true) => "every share",
+                (true, false) => "chosen shares",
+            }
+        ));
+        line(format!(
+            "Last sync: {}",
+            snap.last_sync.map(format_time).unwrap_or_else(|| "not yet".into())
+        ));
+        if let Some(error) = &snap.error {
+            line(format!("Current problem: {error}"));
+        }
+        line(String::new());
+        line(format!("Shares ({}):", snap.shares.len()));
+        for share in &snap.shares {
+            let state = if let Some(error) = &share.error {
+                format!("error: {error}")
+            } else if let Some(location) = &share.location {
+                format!("mounted at {location}")
+            } else if share.wanted {
+                "wanted, not mounted".into()
+            } else {
+                "not mounted".into()
+            };
+            line(format!("  {}: {state}", share.name));
+        }
+    }
+    line(String::new());
+    if history.is_empty() {
+        line("No problems recorded since the app started.".into());
+    } else {
+        line("Recent problems:".into());
+        for (when, message) in history {
+            line(format!("  {} {message}", format_time(when)));
+        }
+    }
+    out
+}
+
 /// Looks for a newer version without installing it; the window then offers
 /// the install.
 #[tauri::command]
@@ -682,7 +839,8 @@ pub fn run() {
             sync_now,
             open_share,
             check_for_update,
-            install_update
+            install_update,
+            diagnostics
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -769,4 +927,29 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Hexy Endpoint");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_times_in_utc() {
+        assert_eq!(format_time(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_time(951_782_400), "2000-02-29 00:00:00 UTC");
+        assert_eq!(format_time(1_796_311_509), "2026-12-03 15:25:09 UTC");
+    }
+
+    #[test]
+    fn records_each_problem_once_and_keeps_the_latest() {
+        let mut inner = Inner::default();
+        note_problem(&mut inner, "a".into());
+        note_problem(&mut inner, "a".into());
+        assert_eq!(inner.history.len(), 1);
+        for i in 0..100 {
+            note_problem(&mut inner, format!("p{i}"));
+        }
+        assert_eq!(inner.history.len(), HISTORY_LEN);
+        assert_eq!(inner.history.back().unwrap().1, "p99");
+    }
 }

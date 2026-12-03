@@ -295,6 +295,37 @@ pub fn open(_host: &str, m: &Mounted) -> Result<(), String> {
         })
 }
 
+/// The distribution's name, for the diagnostics report.
+pub fn os_version() -> String {
+    std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                .map(|v| v.trim_matches('"').to_string())
+        })
+        .unwrap_or_else(|| "Linux".into())
+}
+
+/// How shares are mounted, and what is installed for it, for the
+/// diagnostics report.
+pub fn mount_route() -> String {
+    if kernel_available() {
+        let cifs = ["/usr/sbin/mount.cifs", "/sbin/mount.cifs"]
+            .iter()
+            .any(|p| Path::new(p).is_file());
+        format!(
+            "kernel CIFS via the helper (mount.cifs {})",
+            if cifs { "installed" } else { "missing" }
+        )
+    } else {
+        let helper = if Path::new(HELPER).is_file() { "installed" } else { "not installed" };
+        let pkexec = if on_path("pkexec") { "found" } else { "not found" };
+        let gio = if on_path("gio") { "found" } else { "not found" };
+        format!("gio/gvfs (helper {helper}, pkexec {pkexec}, gio {gio})")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -137,6 +137,11 @@ The line under the app's name says what the problem is.
 | This desktop cannot mount shares for the AppImage | You are using the AppImage on a desktop without gvfs SMB support. Install the `.deb` or `.rpm` instead. |
 | A red dot next to one share | The message beside it says why that share could not be mounted; usually the account has no access to it. |
 
+If you report a problem, click **Copy diagnostics** under **Options** and paste
+the result into your report. It lists the app and system versions, how shares
+are mounted, each share's state and recent errors. It includes the server's
+address but never your username or password.
+
 ## How it works
 
 | | Share discovery | Mounting | Where shares appear |

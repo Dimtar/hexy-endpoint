@@ -277,5 +277,40 @@ els.checkUpdate.addEventListener("click", async () => {
   }
 });
 
+// Copies a plain-text report (no username or password) for bug reports.
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  }
+}
+
+const diagnosticsBtn = $("copy-diagnostics");
+const diagnosticsResult = $("diagnostics-result");
+diagnosticsBtn.addEventListener("click", async () => {
+  diagnosticsBtn.disabled = true;
+  try {
+    const report = await invoke("diagnostics");
+    diagnosticsResult.textContent = (await copyText(report))
+      ? "Copied. Paste it into your bug report."
+      : "Could not copy to the clipboard.";
+  } catch (err) {
+    diagnosticsResult.textContent = `Could not make the report: ${err}`;
+  } finally {
+    diagnosticsBtn.disabled = false;
+  }
+});
+
 listen("state", (event) => render(event.payload));
 invoke("get_state").then(render);

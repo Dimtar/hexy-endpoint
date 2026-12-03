@@ -210,7 +210,8 @@ footer {
   gap: 10px;
   margin-top: 10px;
 }
-#update-result {
+#update-result,
+#diagnostics-result {
   color: var(--muted);
   font-size: 12px;
 }

@@ -129,3 +129,24 @@ pub fn open(_host: &str, m: &Mounted) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+
+/// The Windows version, for the diagnostics report.
+pub fn os_version() -> String {
+    let mut command = Command::new("cmd");
+    command.args(["/C", "ver"]);
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "Windows".into())
+}
+
+/// How shares are mounted, for the diagnostics report.
+pub fn mount_route() -> String {
+    "Windows networking (WNet)".into()
+}

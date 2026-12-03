@@ -182,6 +182,21 @@ pub fn open(_host: &str, m: &Mounted) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// The macOS version, for the diagnostics report.
+pub fn os_version() -> String {
+    Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .map(|o| format!("macOS {}", String::from_utf8_lossy(&o.stdout).trim()))
+        .unwrap_or_else(|| "macOS".into())
+}
+
+/// How shares are mounted, for the diagnostics report.
+pub fn mount_route() -> String {
+    "NetFS (built-in SMB client)".into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
